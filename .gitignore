@@ -9,3 +9,7 @@ backups/
 build/
 dist/
 *.spec
+CLAUDE.md
+PLAN.md
+pytest.ini
+tests/
