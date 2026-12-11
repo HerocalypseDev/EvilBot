@@ -941,12 +941,14 @@ async def before_tick():
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
 @app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.describe(member_role=f"The guild member role. Leave empty to use the role named {MEMBER_ROLE_NAME}.")
 async def setup(interaction: discord.Interaction, panel_channel: discord.TextChannel,
-                officer_role: discord.Role):
-    member_role = discord.utils.get(interaction.guild.roles, name=MEMBER_ROLE_NAME)
+                officer_role: discord.Role, member_role: discord.Role | None = None):
+    member_role = member_role or discord.utils.get(interaction.guild.roles, name=MEMBER_ROLE_NAME)
     if not member_role:
         return await interaction.response.send_message(
-            f"Create a role named `{MEMBER_ROLE_NAME}` first.", ephemeral=True)
+            f"Create a role named `{MEMBER_ROLE_NAME}`, or pick your guild member role in `member_role`.",
+            ephemeral=True)
     await interaction.response.defer(ephemeral=True)
     old = db.get_guild(bot.db, interaction.guild_id)
     try:
@@ -1258,7 +1260,9 @@ async def link_request(interaction: discord.Interaction, ingame_username: str):
     if not row:
         return await interaction.response.send_message("Bot is not set up yet.", ephemeral=True)
     if not interaction.user.get_role(row["member_role_id"]):
-        return await interaction.response.send_message(f"You need the {MEMBER_ROLE_NAME} role first.", ephemeral=True)
+        role = interaction.guild.get_role(row["member_role_id"])
+        return await interaction.response.send_message(
+            f"You need the {role.name if role else MEMBER_ROLE_NAME} role first.", ephemeral=True)
     current = db.get_ign(bot.db, interaction.guild_id, interaction.user.id)
     if current:
         return await interaction.response.send_message(f"You are already linked to **{current}**.", ephemeral=True)
@@ -3067,7 +3071,9 @@ async def dashboard(interaction: discord.Interaction):
         problems.append(f"**Not linked ({len(stats['not_linked'])}):** "
                         + board.join_capped([esc(n) for n in stats["not_linked"]], 300))
     if stats["stale_links"]:
-        problems.append(f"**Linked but no {MEMBER_ROLE_NAME} role ({len(stats['stale_links'])}):** "
+        member_role = guild.get_role(row["member_role_id"])
+        problems.append(f"**Linked but no {member_role.name if member_role else MEMBER_ROLE_NAME} role "
+                        f"({len(stats['stale_links'])}):** "
                         + board.join_capped([esc(n) for n in stats["stale_links"]], 300))
     embed.add_field(name="Roster problems", inline=False, value="\n".join(problems) or "None.")
     if row["xp_channel_id"]:
