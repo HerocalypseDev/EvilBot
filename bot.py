@@ -531,7 +531,6 @@ class Bot(commands.Bot):
     async def setup_hook(self):
         self.add_view(PanelView())  # keeps the panel button working after a restart
         self.add_view(AttendView())
-        self.add_view(BossPollView())
         self.add_view(LinkRequestView())
         self.add_view(XpPanelView())
         self.add_view(XpRequestView())
@@ -652,121 +651,28 @@ async def audit(interaction, text):
     await staff_post(interaction.guild, f"📝 {interaction.user.mention} {text}")
 
 
-class BossPollView(discord.ui.View):
-    """Skip button under each boss poll: staff close the poll with no ping, and the next poll follows."""
-
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    @discord.ui.button(label="Skip this boss (staff)", style=discord.ButtonStyle.secondary, custom_id="boss_skip")
-    async def skip(self, interaction, button):
-        if not await require_staff(interaction):
-            return
-        poll = db.poll_by_message(bot.db, interaction.message.id)
-        now = datetime.now(timezone.utc)
-        # resolved now: the next poll follows boss.NEXT_POLL_DELAY later
-        if not poll or not db.resolve_boss_poll(bot.db, interaction.guild_id, poll["cycle_start"], now.isoformat()):
-            return await interaction.response.send_message("This poll is already closed.", ephemeral=True)
-        await interaction.response.edit_message(
-            content=f"{interaction.message.content}\n**Result:** skipped by {interaction.user.mention}. "
-                    "The next poll follows soon.", view=None, allowed_mentions=discord.AllowedMentions.none())
-        await audit(interaction, f"skipped the guild boss poll for <t:{int(iso_utc(poll['cycle_start']).timestamp())}:t>.")
-
-
-async def close_poll_message(channel, message_id, text):
-    """Add the result line to a poll and remove its Skip button. A deleted poll is fine."""
-    try:
-        message = await channel.fetch_message(message_id)
-        await message.edit(content=f"{message.content}\n{text}", view=None,
-                           allowed_mentions=discord.AllowedMentions.none())
-    except discord.HTTPException as e:
-        log.warning("Could not close boss poll %s: %s", message_id, e)
-
-
-async def clean_old_polls(guild, channel, now):
-    """Delete poll and ping messages a day after their cycle. Marked done even if Discord refuses, so a
-    failing delete is not retried every minute."""
-    for poll in db.polls_to_clean(bot.db, guild.id, (now - timedelta(days=1)).isoformat()):
-        for message_id in filter(None, (poll["message_id"], poll["ping_message_id"])):
-            try:
-                await channel.get_partial_message(message_id).delete()
-            except discord.NotFound:
-                pass
-            except discord.HTTPException as e:
-                log.warning("Could not delete old boss message %s: %s", message_id, e)
-        db.mark_poll_cleaned(bot.db, guild.id, poll["cycle_start"])
-
-
-async def post_boss_poll(guild, channel, role_id, cycle_start):
-    message = await channel.send(boss.poll_text(f"<@&{role_id}>", cycle_start), view=BossPollView())
-    warn_if_role_not_pinged(message, role_id)
-    db.add_boss_poll(bot.db, guild.id, cycle_start.isoformat(), message.id)
-    try:
-        for emoji in boss.EMOJIS:
-            await message.add_reaction(emoji)
-    except discord.HTTPException as e:  # poll is saved: members can still add the numbers themselves
-        log.warning("Could not add reactions to boss poll in guild %s: %s", guild.id, e)
-    log.info("Boss poll posted for %s in guild %s", cycle_start.isoformat(), guild.id)
-
-
-async def count_votes(guild, channel, message_id, role_id):
-    """Votes per option: one per ingame guild member who reacted with that number."""
-    votes = [0] * boss.SLOTS
-    try:
-        message = await channel.fetch_message(message_id)
-        for reaction in message.reactions:
-            if str(reaction.emoji) in boss.EMOJIS:
-                index = boss.EMOJIS.index(str(reaction.emoji))
-                async for user in reaction.users():
-                    member = guild.get_member(user.id)
-                    if member and not member.bot and member.get_role(role_id):
-                        votes[index] += 1
-    except discord.HTTPException as e:  # deleted, or no access: still ping, as if nobody voted
-        log.warning("Cannot read boss poll %s (%s): counting no votes", message_id, e)
-        return [0] * boss.SLOTS
-    return votes
-
-
-_boss_lock = asyncio.Lock()  # /boss start and the minute loop must not post the same poll twice
-
-
 async def boss_tick(guild, row, now):
-    async with _boss_lock:
-        await _boss_tick(guild, row, now)
-
-
-async def _boss_tick(guild, row, now):
-    """Post polls, watch the votes, and ping the guild 10 minutes before the winning time."""
+    """Ping the guild 10 and 2 minutes before each fixed boss time."""
+    spawn = boss.next_spawn(now)
+    due = boss.due_leads(now, spawn)
+    if not due:
+        return
     channel = guild.get_channel(row["boss_channel_id"])
     role = guild.get_role(row["member_role_id"])
     if not channel or not role:
         log.warning("Boss channel or role missing in guild %s", guild.id)
         return
-    latest = db.latest_boss_poll(bot.db, guild.id)
-    state = latest and (iso_utc(latest["cycle_start"]),
-                        latest["resolved_time"] and iso_utc(latest["resolved_time"]))
-    action, when = boss.next_action(state, now)
-    if action == "post":
-        return await post_boss_poll(guild, channel, role.id, when)
-    if action == "end":
-        if db.resolve_boss_poll(bot.db, guild.id, latest["cycle_start"], when.isoformat()):
-            await close_poll_message(channel, latest["message_id"], boss.result_text(None, 0))
+    # every due ping is claimed before sending, so a restart never double-pings and a bot that was off
+    # sends only the latest due ping, not both
+    claimed = [lead for lead in due if db.claim_post(bot.db, guild.id, f"boss{lead // timedelta(minutes=1)}",
+                                                     spawn.isoformat())]
+    if not claimed:
         return
-    if action == "wait":
-        return await clean_old_polls(guild, channel, now)
-    cycle = state[0]
-    times = boss.slot_times(cycle)
-    votes = await count_votes(guild, channel, latest["message_id"], role.id)
-    pick = boss.pick_ping(now, cycle, votes)
-    # the slot is claimed before sending, so a restart never double-pings
-    if pick is not None and db.resolve_boss_poll(bot.db, guild.id, latest["cycle_start"],
-                                                 times[pick].isoformat()):
-        db.add_boss(bot.db, guild.id, times[pick].isoformat())  # attendance opens at this time
-        ping = await channel.send(boss.ping_text(role.mention, times[pick], votes[pick]))
-        warn_if_role_not_pinged(ping, role.id)
-        db.save_ping_message(bot.db, guild.id, latest["cycle_start"], ping.id)
-        await close_poll_message(channel, latest["message_id"], boss.result_text(times[pick], votes[pick]))
-        log.info("Boss ping for %s in guild %s, votes %s", times[pick].isoformat(), guild.id, votes)
+    db.add_boss(bot.db, guild.id, spawn.isoformat())  # attendance opens at this time
+    ping = await channel.send(boss.ping_text(role.mention, spawn))
+    warn_if_role_not_pinged(ping, role.id)
+    log.info("Boss ping for %s in guild %s, %s min before", spawn.isoformat(), guild.id,
+             claimed[-1] // timedelta(minutes=1))
 
 
 async def post_weekly_leaderboard(guild, row, now):
@@ -1577,33 +1483,32 @@ async def export(interaction: discord.Interaction):
         file=discord.File(io.BytesIO(data), "donations.csv"), ephemeral=True)
 
 
-boss_group = app_commands.Group(name="boss", description="Guild boss time polls.", guild_only=True)
+boss_group = app_commands.Group(name="boss", description="Guild boss pings.", guild_only=True)
 
 
-@boss_group.command(name="start", description="Staff: start the boss time polls in a channel.")
+@boss_group.command(name="start", description="Staff: ping the guild in a channel 10 and 2 minutes before each boss.")
 async def boss_start(interaction: discord.Interaction, channel: discord.TextChannel):
     if not await require_staff(interaction):
         return
     if not db.get_guild(bot.db, interaction.guild_id):
         return await interaction.response.send_message("Run /setup first.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True)
+    perms = channel.permissions_for(interaction.guild.me)
+    if not (perms.view_channel and perms.send_messages):
+        return await interaction.response.send_message(
+            f"I cannot post in {channel.mention}. Give the bot View Channel and Send Messages there, "
+            "then run /boss start again.", ephemeral=True)
     db.save_guild(bot.db, interaction.guild_id, boss_channel_id=channel.id)
-    try:
-        await boss_tick(interaction.guild, db.get_guild(bot.db, interaction.guild_id),
-                        datetime.now(timezone.utc))
-    except discord.HTTPException as e:
-        return await interaction.followup.send(
-            f"Could not post in {channel.mention}: {e}\nGive the bot View Channel, Send Messages, "
-            "Add Reactions and Read Message History there, then run /boss start again.", ephemeral=True)
-    await interaction.followup.send(f"Boss polls started in {channel.mention}.", ephemeral=True)
+    ts = int(boss.next_spawn(datetime.now(timezone.utc)).timestamp())
+    await interaction.response.send_message(
+        f"Boss pings started in {channel.mention}. Next boss: <t:{ts}:t> (<t:{ts}:R>).", ephemeral=True)
 
 
-@boss_group.command(name="stop", description="Staff: stop the boss time polls.")
+@boss_group.command(name="stop", description="Staff: stop the boss pings.")
 async def boss_stop(interaction: discord.Interaction):
     if not await require_staff(interaction):
         return
     db.save_guild(bot.db, interaction.guild_id, boss_channel_id=None)
-    await interaction.response.send_message("Boss polls stopped.", ephemeral=True)
+    await interaction.response.send_message("Boss pings stopped.", ephemeral=True)
 
 
 bot.tree.add_command(boss_group)
@@ -3042,10 +2947,9 @@ async def dashboard(interaction: discord.Interaction):
         t = iso_utc(latest["boss_time"])
         embed.add_field(name="Latest guild boss", value=f"<t:{int(t.timestamp())}:t> · logging "
                         f"{boss.attend_state(t, now)}\n**{len(db.attendance_for_boss(bot.db, latest['id']))}** attended")
-    poll = db.latest_boss_poll(bot.db, guild.id)
-    if row["boss_channel_id"] and poll:
-        embed.add_field(name="Boss poll", value=f"Open for <t:{int(iso_utc(poll['cycle_start']).timestamp())}:t>"
-                        if not poll["resolved_time"] else "Next poll soon")
+    if row["boss_channel_id"]:
+        ts = int(boss.next_spawn(now).timestamp())
+        embed.add_field(name="Next boss ping", value=f"<t:{ts}:t> · <t:{ts}:R>")
     checked, missed = board.missed_in_row(bot.db, guild.id, tracked, now, 4)
     if checked:
         embed.add_field(name=f"Missed the last {checked} bosses", value=f"**{len(missed)}** members")
@@ -3094,7 +2998,7 @@ async def dashboard(interaction: discord.Interaction):
     embed.add_field(name="Bot", inline=False,
                     value=f"Version {VERSION} · up since <t:{int(STARTED.timestamp())}:R>\n"
                           f"Database {size} · last daily backup: {last_backup[11:21] if last_backup else 'none yet'}")
-    channels = [("Panel", row["panel_channel_id"]), ("Boss polls", row["boss_channel_id"]),
+    channels = [("Panel", row["panel_channel_id"]), ("Boss pings", row["boss_channel_id"]),
              ("Attendance", row["attend_channel_id"]), ("Data", row["data_channel_id"]),
              ("Attendance data", row["attend_data_channel_id"]), ("Staff", row["staff_channel_id"]),
              ("Welcome", row["welcome_channel_id"]), ("XP", row["xp_channel_id"]),

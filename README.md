@@ -15,7 +15,7 @@ It tracks member activity, organizes events and gives staff the data they need, 
 - **Daily activity logging:** staff log one member, several, or everyone at once, for today or yesterday.
 - **Member cards:** `/me` shows today's status, streak, this month and rank.
 - **XP system:** daily XP cap, cap streaks and a 01:00 UTC reminder for members under the cap.
-- **Event polls and attendance:** automatic time polls and a live attendance board.
+- **Boss pings and attendance:** pings 10 and 2 minutes before each guild boss, and a live attendance board.
 - **Live data channels:** stats boards that update themselves.
 - **Staff tools:** private audit log, link requests, welcome flow, CSV export and on-demand database backup.
 - **Reliability:** automatic daily backups, crash restart and versioned releases.

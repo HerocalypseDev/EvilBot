@@ -46,13 +46,6 @@ CREATE TABLE IF NOT EXISTS submissions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_per_day
     ON submissions (guild_id, discord_id, day_utc) WHERE status = 'approved';
-CREATE TABLE IF NOT EXISTS boss_polls (
-    guild_id      INTEGER NOT NULL,
-    cycle_start   TEXT NOT NULL,
-    message_id    INTEGER NOT NULL,
-    resolved_time TEXT,
-    PRIMARY KEY (guild_id, cycle_start)
-);
 CREATE TABLE IF NOT EXISTS reminders (
     guild_id       INTEGER NOT NULL,
     day_utc        TEXT NOT NULL,
@@ -197,10 +190,6 @@ def connect(path):
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
-    have = {r["name"] for r in conn.execute("PRAGMA table_info(boss_polls)")}
-    for column in ("ping_message_id", "cleaned_at"):  # columns added after the first release
-        if column not in have:
-            conn.execute(f"ALTER TABLE boss_polls ADD COLUMN {column} {'INTEGER' if column.endswith('id') else 'TEXT'}")
     have = {r["name"] for r in conn.execute("PRAGMA table_info(guilds)")}
     for column, kind in (("boss_channel_id", "INTEGER"), ("data_channel_id", "INTEGER"),
                          ("data_message_ids", "TEXT"), ("attend_channel_id", "INTEGER"),
@@ -247,50 +236,7 @@ def get_guild(conn, guild_id):
     return conn.execute("SELECT * FROM guilds WHERE guild_id = ?", (guild_id,)).fetchone()
 
 
-# --- boss polls ---
-
-def add_boss_poll(conn, guild_id, cycle_start, message_id):
-    with conn:
-        conn.execute("INSERT INTO boss_polls (guild_id, cycle_start, message_id) VALUES (?, ?, ?)",
-                     (guild_id, cycle_start, message_id))
-
-
-def latest_boss_poll(conn, guild_id):
-    return conn.execute("SELECT * FROM boss_polls WHERE guild_id = ? ORDER BY cycle_start DESC LIMIT 1",
-                        (guild_id,)).fetchone()
-
-
-def resolve_boss_poll(conn, guild_id, cycle_start, resolved_time):
-    """Claim the end of a poll. True only the first time, so a restart never double-pings."""
-    with conn:
-        return conn.execute(
-            "UPDATE boss_polls SET resolved_time = ? WHERE guild_id = ? AND cycle_start = ? "
-            "AND resolved_time IS NULL", (resolved_time, guild_id, cycle_start)).rowcount == 1
-
-
-def poll_by_message(conn, message_id):
-    return conn.execute("SELECT * FROM boss_polls WHERE message_id = ?", (message_id,)).fetchone()
-
-
-def save_ping_message(conn, guild_id, cycle_start, message_id):
-    with conn:
-        conn.execute("UPDATE boss_polls SET ping_message_id = ? WHERE guild_id = ? AND cycle_start = ?",
-                     (message_id, guild_id, cycle_start))
-
-
-def polls_to_clean(conn, guild_id, before, limit=5):
-    """Closed polls whose cycle started before `before` (ISO 8601 UTC) and whose messages are not deleted yet."""
-    return conn.execute("SELECT * FROM boss_polls WHERE guild_id = ? AND cycle_start < ? AND resolved_time IS NOT NULL "
-                        "AND cleaned_at IS NULL ORDER BY cycle_start LIMIT ?", (guild_id, before, limit)).fetchall()
-
-
-def mark_poll_cleaned(conn, guild_id, cycle_start):
-    with conn:
-        conn.execute("UPDATE boss_polls SET cleaned_at = ? WHERE guild_id = ? AND cycle_start = ?",
-                     (now_iso(), guild_id, cycle_start))
-
-
-# --- boss attendance: one boss row per ping, at the winning time ---
+# --- boss attendance: one boss row per boss time, added at its first ping ---
 
 def add_boss(conn, guild_id, boss_time):
     """boss_time = ISO 8601 UTC. Day = its UTC date. A second add for the same time is ignored."""
