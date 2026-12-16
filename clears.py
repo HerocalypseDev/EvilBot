@@ -1,0 +1,61 @@
+import asyncio
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+SCRIPT = Path(__file__).with_name("forensics") / "image_forensics.py"
+MAX_PX = 3_000_000  # RAM guard: one check peaks near 360 MB at 2.7 MP; 1080p screenshots are 2.1 MP
+MAX_BYTES = 15 * 2**20
+MAX_IMAGES = 5
+TIMEOUT = 180
+lock = asyncio.Semaphore(1)  # one check at a time, so RAM peaks never add up
+
+
+def is_welcome_reply(message, ref, bot_id, welcome_channel_id):
+    """A reply in the welcome channel, by the member the bot's welcome message pinged."""
+    return (message.channel.id == welcome_channel_id and ref.author.id == bot_id
+            and ref.content.startswith("Welcome ") and message.author.id in [m.id for m in ref.mentions])
+
+
+def images(attachments):
+    return [a for a in attachments if (a.content_type or "").startswith("image/") and a.size <= MAX_BYTES
+            and (a.width or 0) * (a.height or 0) <= MAX_PX][:MAX_IMAGES]
+
+
+def verdict(r):
+    worst = max(r["edited_percent"], r["ai_generated_percent"])
+    return "likely faked" if worst >= 80 else "check by hand" if worst >= 40 else "no signs found"
+
+
+def report(r, who, url):
+    c = r["clears"]
+    prefix = f'"Your clears: {c["raw"]}": '
+    found = [s.removeprefix(prefix) for s in r["edit_evidence"] + r["ai_evidence"] if not s.startswith("No EXIF at all")]
+    notes = [n for n in c["notes"] if not n.startswith("Leaderboard values read")]
+    text = (f"🔎 Clears check on {who}'s reply ({url})\n"
+            f"Your clears: {c['raw']}: {verdict(r)} (edited {r['edited_percent']:.0f}%, AI {r['ai_generated_percent']:.0f}%)"
+            + "".join(f"\n• {s}" for s in found[:4] + notes))
+    return text[:2000]
+
+
+async def check(data, suffix):
+    """Run the forensics tool on one image in its own process, so its RAM is freed when it ends."""
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
+        f.write(data)
+    try:
+        async with lock:
+            proc = await asyncio.create_subprocess_exec(sys.executable, str(SCRIPT), "--json", "--no-report", f.name,
+                                                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            try:
+                out, err = await asyncio.wait_for(proc.communicate(), TIMEOUT)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise
+        results = json.loads(out or b"[]")
+        if not results:
+            raise RuntimeError(err.decode(errors="replace").strip()[-300:] or f"exit code {proc.returncode}")
+        return results[0]
+    finally:
+        Path(f.name).unlink(missing_ok=True)

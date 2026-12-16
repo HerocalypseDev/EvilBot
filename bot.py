@@ -4,6 +4,7 @@ import json
 import logging
 import logging.handlers
 import os
+import sys
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
@@ -17,6 +18,7 @@ load_dotenv()  # before importing config: it reads REMINDER_MINUTES from the env
 import backup
 import board
 import boss
+import clears
 import db
 import reminders
 from config import (BACKUP_HOUR_UTC, DATA_PAGE, IGN_MAX, IGN_MIN, LOA_COOLDOWN_DAYS, LOA_MAX_DAYS,
@@ -27,6 +29,7 @@ STARTED = datetime.now(timezone.utc)
 
 intents = discord.Intents.default()
 intents.members = True  # privileged: needed for role checks and the not-donated list
+intents.message_content = True  # privileged: needed to see images in replies that do not ping the bot
 
 
 def is_staff(interaction):
@@ -567,6 +570,11 @@ class Bot(commands.Bot):
         except discord.HTTPException as e:
             log.warning("Welcome message failed in guild %s: %s", member.guild.id, e)
 
+    async def on_message(self, message):
+        await self.process_commands(message)
+        if message.guild and message.reference and message.attachments and not message.author.bot:
+            await check_welcome_reply(message)
+
     async def close(self):
         if not self.is_closed():
             await post_offline_notice()
@@ -644,6 +652,32 @@ async def staff_post(guild, text=None, **kwargs):
         await channel.send(text, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
     except discord.HTTPException as e:
         log.warning("Staff channel post failed in guild %s: %s", guild.id, e)
+
+
+async def check_welcome_reply(message):
+    """Run the clears check on images the new member posts in reply to their welcome message. Result goes to staff only."""
+    row = db.get_guild(bot.db, message.guild.id)
+    if not row or message.channel.id != row["welcome_channel_id"]:
+        return
+    ref = message.reference.resolved
+    if not isinstance(ref, discord.Message):
+        try:
+            ref = await message.channel.fetch_message(message.reference.message_id)
+        except discord.HTTPException:
+            return
+    if not clears.is_welcome_reply(message, ref, bot.user.id, row["welcome_channel_id"]):
+        return
+    if getattr(sys, "frozen", False):  # in the .exe, sys.executable is the bot itself, so a check would start a second bot
+        log.warning("Clears check skipped: it only runs from Python, not the .exe")
+        return
+    for a in clears.images(message.attachments):
+        try:
+            r = await clears.check(await a.read(), Path(a.filename).suffix)
+        except Exception as e:
+            log.warning("Clears check failed for %s in guild %s: %s", a.filename, message.guild.id, e)
+            continue
+        if r["clears"] and r["clears"]["found"]:
+            await staff_post(message.guild, clears.report(r, message.author.mention, message.jump_url))
 
 
 async def audit(interaction, text):
@@ -3036,7 +3070,7 @@ if __name__ == "__main__":
         log.error("Discord refused the token. Reset it in the Developer Portal and update .env.")
         raise SystemExit(0)
     except discord.PrivilegedIntentsRequired:
-        log.error("Turn on Server Members Intent in the Developer Portal (Bot tab), then start again.")
+        log.error("Turn on Server Members Intent and Message Content Intent in the Developer Portal (Bot tab), then start again.")
         raise SystemExit(0)
     except Exception:
         log.exception("Bot crashed")
