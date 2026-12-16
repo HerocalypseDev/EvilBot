@@ -416,7 +416,7 @@ def find_clears(lines):
     from difflib import SequenceMatcher
     best = None
     for rec in lines:
-        m = re.search(r"(\d[\d,.\s]*\d|\d)\s*$", rec["text"])
+        m = re.search(r"(\d[\d,.\s]*?\d|\d)\s*(?:[^\d#]{0,3}#\s*\d+)?\s*$", rec["text"])
         if not m:
             continue
         label = re.sub(r"[^a-z]", "", rec["text"][:m.start()].lower())
@@ -476,8 +476,15 @@ def clears_features(rgb, rec):
         else:
             merged.append(dict(c, ids=[c["i"]]))
     number = merged
-    digits = [c for c in number if c["h"] > 0.5 * max(c["h"] for c in number)]
+    label = [c for c in label if c["cx"] < number[0]["x0"]]
+    if len(label) < 5:
+        return None
     asc = float(np.mean(sorted(c["h"] for c in label)[-2:]))
+    for i in range(1, len(number)):
+        if number[i]["x0"] - number[i - 1]["x1"] > 0.3 * asc:  # "Your clears: 3,535 • #60": keep the number, drop the rank
+            number = number[:i]
+            break
+    digits = [c for c in number if c["h"] > 0.5 * max(c["h"] for c in number)]
     xh = [c for c in label if 0.45 * asc < c["h"] < 0.8 * asc] or label
     xs = np.array([c["cx"] for c in xh])
     bs = np.array([c["y1"] for c in xh], np.float32)
@@ -528,7 +535,7 @@ def board_logic(lines, clears_rec, number):
     return findings, notes
 
 
-def text_integrity(lines):
+def text_integrity(lines, width):
     from difflib import SequenceMatcher
     findings = []
     words = [r for r in lines if re.search(r"[A-Za-z]{3,}", r["text"]) and r["box"][3] - r["box"][1] >= 12]
@@ -540,6 +547,8 @@ def text_integrity(lines):
         p = re.sub(r"[^a-z]", "", phrase)
         best, txt = 0.0, ""
         for r in lines:
+            if r["box"][0] <= 2 or r["box"][2] >= width - 3:  # cut off by the screen edge, not mangled
+                continue
             t = re.sub(r"[^a-z]", "", r["text"].lower())
             if len(t) >= 0.6 * len(p):
                 ratio = SequenceMatcher(None, p, t[:len(p) + 4]).ratio()
@@ -553,7 +562,7 @@ def text_integrity(lines):
 def check_clears(rgb, lines=None):
     lines = lines if lines is not None else run_ocr(rgb)
     rec, raw = find_clears(lines)
-    out = {"found": rec is not None, "number": parse_number(raw), "raw": raw, "edit": [], "ai": text_integrity(lines), "notes": [], "features": None, "digits": []}
+    out = {"found": rec is not None, "number": parse_number(raw), "raw": raw, "edit": [], "ai": text_integrity(lines, rgb.width), "notes": [], "features": None, "digits": []}
     if rec is None:
         out["notes"].append("No \"Your clears: N\" line found")
         return out
