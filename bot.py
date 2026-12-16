@@ -671,11 +671,14 @@ async def check_welcome_reply(message):
         log.warning("Clears check skipped: it only runs from Python, not the .exe")
         return
     for a in clears.images(message.attachments):
+        started = datetime.now(timezone.utc)
         try:
             r = await clears.check(await a.read(), Path(a.filename).suffix)
         except Exception as e:
-            log.warning("Clears check failed for %s in guild %s: %s", a.filename, message.guild.id, e)
+            log.warning("Clears check failed for %s in guild %s: %r", a.filename, message.guild.id, e)
             continue
+        log.info("Clears check on %s from %s: %s (%.0fs)", a.filename, message.author,
+                 clears.summary(r), (datetime.now(timezone.utc) - started).total_seconds())
         if r["clears"] and r["clears"]["found"]:
             await staff_post(message.guild, clears.report(r, message.author.mention, message.jump_url))
 

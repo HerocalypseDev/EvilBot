@@ -9,10 +9,11 @@ import sys
 from pathlib import Path
 
 import cv2
+cv2.setNumThreads(1)
 import numpy as np
 from PIL import Image, ImageChops, ExifTags
 from scipy import ndimage
-from scipy.fft import dctn
+from scipy.fft import dct
 
 AI_MARKERS = {
     b"trainedAlgorithmicMedia": "IPTC source type: made by AI",
@@ -305,36 +306,45 @@ def copy_move_keypoints(gray8):
 
 def copy_move_blocks(gray, size=16, step=4):
     h, w = gray.shape
+    if h <= size or w <= size:
+        return []
+    c = dct(np.eye(size, dtype=gray.dtype), norm="ortho", axis=0)[:4]
+    wins = np.lib.stride_tricks.sliding_window_view(gray, (size, size))[:h - size:step, :w - size:step]
+    xs = np.arange(0, w - size, step)
     feats, pos = [], []
-    for y in range(0, h - size, step):
-        for x in range(0, w - size, step):
-            b = gray[y:y + size, x:x + size]
-            if b.std() < 3:
-                continue
-            d = dctn(b, norm="ortho")[:4, :4].ravel()
-            feats.append(np.round(d / 4))
-            pos.append((x, y))
+    for r, y in enumerate(range(0, h - size, step)):
+        row = wins[r]
+        keep = row.std(axis=(1, 2)) >= 3
+        d = (c @ row[keep] @ c.T).reshape(-1, 16)
+        feats.append(np.round(d / 4))
+        pos.append(np.column_stack([xs[keep], np.full(int(keep.sum()), y)]))
+    feats = np.concatenate(feats)
+    pos = np.concatenate(pos)
     if len(feats) < 50:
         return []
-    feats = np.array(feats)
-    pos = np.array(pos)
     order = np.lexsort(feats.T[::-1])
     feats, pos = feats[order], pos[order]
+    n = len(feats)
+    ok = np.ones(n, bool)
+    pairs = []
+    for k in range(1, 4):
+        ok = ok[:n - k] & (np.abs(feats[:n - k] - feats[k:]).max(axis=1) <= 1)
+        i = np.nonzero(ok)[0]
+        pairs.append(np.column_stack([i, i + k, np.full(len(i), k)]))
+    pairs = np.concatenate(pairs)
+    pairs = pairs[np.lexsort((pairs[:, 2], pairs[:, 0]))]
     shifts = {}
-    for i in range(len(feats) - 1):
-        for j in range(i + 1, min(i + 4, len(feats))):
-            if np.abs(feats[i] - feats[j]).max() > 1:
-                break
-            d = pos[j] - pos[i]
-            if abs(d[0]) + abs(d[1]) < 32:
-                continue
-            if d[0] < 0 or (d[0] == 0 and d[1] < 0):
-                d = -d
-                a, b = pos[j], pos[i]
-            else:
-                a, b = pos[i], pos[j]
-            key = (int(d[0]) // 2, int(d[1]) // 2)
-            shifts.setdefault(key, []).append((a, b))
+    for i, j, _ in pairs:
+        d = pos[j] - pos[i]
+        if abs(d[0]) + abs(d[1]) < 32:
+            continue
+        if d[0] < 0 or (d[0] == 0 and d[1] < 0):
+            d = -d
+            a, b = pos[j], pos[i]
+        else:
+            a, b = pos[i], pos[j]
+        key = (int(d[0]) // 2, int(d[1]) // 2)
+        shifts.setdefault(key, []).append((a, b))
     best = max(shifts.values(), key=len, default=[])
     if len(best) < 25:
         return []

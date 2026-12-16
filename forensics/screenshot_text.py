@@ -20,6 +20,15 @@ def run_ocr(rgb):
     global _ocr
     from rapidocr_onnxruntime import RapidOCR
     if _ocr is None:
+        import onnxruntime
+        import rapidocr_onnxruntime.utils as ortutils
+
+        class OneThread(onnxruntime.SessionOptions):  # small hosts cap CPU: extra threads only add overhead
+            def __init__(self):
+                super().__init__()
+                self.intra_op_num_threads = self.inter_op_num_threads = 1
+
+        ortutils.SessionOptions = OneThread
         _ocr = RapidOCR()
     arr = np.asarray(rgb)[:, :, ::-1].copy()
     h, w = arr.shape[:2]
