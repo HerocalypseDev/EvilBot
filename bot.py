@@ -572,8 +572,8 @@ class Bot(commands.Bot):
 
     async def on_message(self, message):
         await self.process_commands(message)
-        if message.guild and message.reference and message.attachments and not message.author.bot:
-            await check_welcome_reply(message)
+        if message.guild and message.attachments and not message.author.bot:
+            await check_welcome_images(message)
 
     async def close(self):
         if not self.is_closed():
@@ -654,18 +654,30 @@ async def staff_post(guild, text=None, **kwargs):
         log.warning("Staff channel post failed in guild %s: %s", guild.id, e)
 
 
-async def check_welcome_reply(message):
-    """Run the clears check on images the new member posts in reply to their welcome message. Result goes to staff only."""
+async def pinged_by_welcome(message, welcome_channel_id):
+    """True if a welcome message from the bot pinged this poster: the one they replied to, or one in recent history."""
+    try:
+        if message.reference:
+            ref = message.reference.resolved
+            if not isinstance(ref, discord.Message):
+                ref = await message.channel.fetch_message(message.reference.message_id)
+            if clears.is_welcome_reply(message, ref, bot.user.id, welcome_channel_id):
+                return True
+        async for m in message.channel.history(limit=clears.WELCOME_LOOKBACK, before=message):
+            if clears.is_welcome_reply(message, m, bot.user.id, welcome_channel_id):
+                return True
+    except discord.HTTPException as e:
+        log.warning("Welcome lookup failed in guild %s: %s", message.guild.id, e)
+    return False
+
+
+async def check_welcome_images(message):
+    """Run the clears check on images a new member posts in the welcome channel after the bot pinged them.
+    Result goes to staff only."""
     row = db.get_guild(bot.db, message.guild.id)
-    if not row or message.channel.id != row["welcome_channel_id"]:
+    if not row or message.channel.id != row["welcome_channel_id"] or not clears.images(message.attachments):
         return
-    ref = message.reference.resolved
-    if not isinstance(ref, discord.Message):
-        try:
-            ref = await message.channel.fetch_message(message.reference.message_id)
-        except discord.HTTPException:
-            return
-    if not clears.is_welcome_reply(message, ref, bot.user.id, row["welcome_channel_id"]):
+    if not await pinged_by_welcome(message, row["welcome_channel_id"]):
         return
     if getattr(sys, "frozen", False):  # in the .exe, sys.executable is the bot itself, so a check would start a second bot
         log.warning("Clears check skipped: it only runs from Python, not the .exe")

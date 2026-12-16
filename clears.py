@@ -13,11 +13,12 @@ MAX_IMAGES = 5
 TIMEOUT = 600
 CPU_SHARE = 0.5  # share of each second the check may run; lower it if the host still flags high CPU
 ONE_THREAD = {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+WELCOME_LOOKBACK = 200  # ponytail: messages searched back for the welcome ping; older pings are missed
 lock = asyncio.Semaphore(1)  # one check at a time, so RAM peaks never add up
 
 
 def is_welcome_reply(message, ref, bot_id, welcome_channel_id):
-    """A reply in the welcome channel, by the member the bot's welcome message pinged."""
+    """ref is the bot's welcome message in the welcome channel, and it pinged the author of message."""
     return (message.channel.id == welcome_channel_id and ref.author.id == bot_id
             and ref.content.startswith("Welcome ") and message.author.id in [m.id for m in ref.mentions])
 
