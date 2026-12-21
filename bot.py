@@ -1171,11 +1171,18 @@ class LinkRequestView(discord.ui.View):
         embed.add_field(name="Result", value=text, inline=False)
         await interaction.response.edit_message(embed=embed, view=None)
         member = interaction.guild.get_member(member_id)
+        error = "member not in the server"
         try:
             if member:
                 await member.send(dm)
-        except discord.HTTPException:  # DMs closed: the member sees it in /me instead
-            pass
+                return
+        except discord.HTTPException as e:
+            error = e
+        # DMs closed: tell the officer, so they can pass the answer on
+        log.info("DM to %s not delivered in guild %s: %s", member_id, interaction.guild_id, error)
+        await interaction.followup.send(f"Saved, but <@{member_id}> did not get the DM (DMs closed, or they left the server). "
+                                        "Tell them yourself.", ephemeral=True,
+                                        allowed_mentions=discord.AllowedMentions.none())
 
     @discord.ui.button(label="Approve", style=discord.ButtonStyle.green, custom_id="linkreq_approve")
     async def approve(self, interaction, button):
