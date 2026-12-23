@@ -7,6 +7,7 @@ import os
 import sys
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 import discord
 from discord import app_commands
