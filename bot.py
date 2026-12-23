@@ -18,7 +18,6 @@ load_dotenv()  # before importing config: it reads REMINDER_MINUTES from the env
 import backup
 import board
 import boss
-import clears
 import db
 import reminders
 from config import (BACKUP_HOUR_UTC, DATA_PAGE, IGN_MAX, IGN_MIN, LOA_COOLDOWN_DAYS, LOA_MAX_DAYS,
@@ -574,8 +573,6 @@ class Bot(commands.Bot):
         await self.process_commands(message)
         if message.guild:
             await check_queue_levelup(message)
-            if message.attachments and not message.author.bot:
-                await check_welcome_images(message)
 
     async def close(self):
         if not self.is_closed():
@@ -654,47 +651,6 @@ async def staff_post(guild, text=None, **kwargs):
         await channel.send(text, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
     except discord.HTTPException as e:
         log.warning("Staff channel post failed in guild %s: %s", guild.id, e)
-
-
-async def pinged_by_welcome(message, welcome_channel_id):
-    """True if a welcome message from the bot pinged this poster: the one they replied to, or one in recent history."""
-    try:
-        if message.reference:
-            ref = message.reference.resolved
-            if not isinstance(ref, discord.Message):
-                ref = await message.channel.fetch_message(message.reference.message_id)
-            if clears.is_welcome_reply(message, ref, bot.user.id, welcome_channel_id):
-                return True
-        async for m in message.channel.history(limit=clears.WELCOME_LOOKBACK, before=message):
-            if clears.is_welcome_reply(message, m, bot.user.id, welcome_channel_id):
-                return True
-    except discord.HTTPException as e:
-        log.warning("Welcome lookup failed in guild %s: %s", message.guild.id, e)
-    return False
-
-
-async def check_welcome_images(message):
-    """Run the clears check on images a new member posts in the welcome channel after the bot pinged them.
-    Result goes to staff only."""
-    row = db.get_guild(bot.db, message.guild.id)
-    if not row or message.channel.id != row["welcome_channel_id"] or not clears.images(message.attachments):
-        return
-    if not await pinged_by_welcome(message, row["welcome_channel_id"]):
-        return
-    if getattr(sys, "frozen", False):  # in the .exe, sys.executable is the bot itself, so a check would start a second bot
-        log.warning("Clears check skipped: it only runs from Python, not the .exe")
-        return
-    for a in clears.images(message.attachments):
-        started = datetime.now(timezone.utc)
-        try:
-            r = await clears.check(await a.read(), Path(a.filename).suffix)
-        except Exception as e:
-            log.warning("Clears check failed for %s in guild %s: %r", a.filename, message.guild.id, e)
-            continue
-        log.info("Clears check on %s from %s: %s (%.0fs)", a.filename, message.author,
-                 clears.summary(r), (datetime.now(timezone.utc) - started).total_seconds())
-        if r["clears"] and r["clears"]["found"]:
-            await staff_post(message.guild, clears.report(r, message.author.mention, message.jump_url))
 
 
 async def audit(interaction, text):
