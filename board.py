@@ -588,3 +588,75 @@ def top_raiders(counts):
     """counts = {discord_id: raids}. Returns (rank 1 ids, rank 2-3 ids). Equal counts share a rank; 0 never ranks."""
     rank = {i: 1 + sum(c > n for c in counts.values()) for i, n in counts.items() if n}
     return {i for i, r in rank.items() if r == 1}, {i for i, r in rank.items() if 1 < r <= 3}
+
+
+# --- queue leaderboard ---
+
+def queue_ranked(rows, sort_by="raids"):
+    """rows = [(discord_id, name, raids, level)].
+    Returns [(rank, discord_id, name, raids, level)], sorted highest first by ONLY sort_by ('raids' or 'level').
+    The other column never affects ranking. Equal primary values share a rank."""
+    idx = 2 if sort_by == "raids" else 3
+    rows = sorted(rows, key=lambda r: (-r[idx], r[1].lower()))
+    return [(1 + sum(o[idx] > r[idx] for o in rows), r[0], r[1], r[2], r[3]) for r in rows]
+
+
+def queue_line(rank, name, primary, secondary, width=14):
+    """One code-block row: rank, Discord name, primary stat (determines rank), secondary stat (3rd column)."""
+    return f"{rank:>3}. {pad(name, width)} {primary:>6,}  {secondary:>5,}"
+
+
+_MENTION_RE = re.compile(r"<@!?(\d{15,22})>")
+_LEVEL_RE = re.compile(
+    r"(?:reached|leveled\s+up\s+to|levelled\s+up\s+to|advanced\s+to|now|is)\s+(?:level|lvl|lv\.?)\s*\**(\d{1,6})\b"
+    r"|(?:level|lvl|lv\.?)\s*\**(\d{1,6})\b",
+    re.IGNORECASE,
+)
+
+
+def parse_arcane_levelup(content="", embed_texts=(), mention_ids=()):
+    """Extract (discord_id, level) from an Arcane level-up message (content and/or embeds).
+    Returns None if no user ID or exact level number is found."""
+    combined = "\n".join([content or "", *(t for t in embed_texts if t)])
+    if not combined.strip():
+        return None
+    level_match = _LEVEL_RE.search(combined)
+    if not level_match:
+        return None
+    level = int(level_match.group(1) or level_match.group(2))
+    uid_match = _MENTION_RE.search(combined)
+    if uid_match:
+        return int(uid_match.group(1)), level
+    if len(mention_ids) == 1:
+        return int(mention_ids[0]), level
+    return None
+
+
+def parse_queue_bulk(text, name_to_id):
+    """Parse lines of 'identifier: raids, level' (also accepts '<@id>' or raw discord id).
+    Returns (entries, bad) where entries = {discord_id: (raids, level)}."""
+    entries, bad = {}, []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        who, sep, rest = line.partition(":")
+        if not sep:
+            bad.append(line)
+            continue
+        who_s = who.strip()
+        did = None
+        m = _MENTION_RE.fullmatch(who_s)
+        if m:
+            did = int(m.group(1))
+        elif re.fullmatch(r"\d{15,22}", who_s):
+            did = int(who_s)
+        else:
+            did = name_to_id.get(who_s.lower())
+        parts = [p.strip() for p in rest.split(",")]
+        if did is None or len(parts) != 2 or not all(re.fullmatch(r"\d{1,6}", p) for p in parts):
+            bad.append(line)
+            continue
+        entries[did] = (int(parts[0]), int(parts[1]))
+    return entries, bad
+

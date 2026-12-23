@@ -572,8 +572,10 @@ class Bot(commands.Bot):
 
     async def on_message(self, message):
         await self.process_commands(message)
-        if message.guild and message.attachments and not message.author.bot:
-            await check_welcome_images(message)
+        if message.guild:
+            await check_queue_levelup(message)
+            if message.attachments and not message.author.bot:
+                await check_welcome_images(message)
 
     async def close(self):
         if not self.is_closed():
@@ -2933,6 +2935,395 @@ async def raids_log(interaction: discord.Interaction, member: discord.Member, ra
 @app_commands.guild_only()
 async def raids_update(interaction: discord.Interaction):
     await open_raids_form(interaction)
+
+
+# --- queue leaderboard (applicants waiting to join the guild) ---
+
+QUEUE_ROWS = 50
+_queue_lock = asyncio.Lock()
+
+
+def queue_rows(guild):
+    """[(discord_id, display_name, raids, level)] for every member in the queue table."""
+    out = []
+    for r in db.queue_list(bot.db, guild.id):
+        m = guild.get_member(r["discord_id"])
+        name = m.display_name if m else f"User {r['discord_id']}"
+        out.append((r["discord_id"], name, r["raids"], r["level"]))
+    return out
+
+
+def queue_embed(guild, rows, sort_by="raids"):
+    """Build one of the two queue leaderboard embeds.
+    sort_by='raids': ranked by raids only; Discord level is the 3rd column and does not affect ranking.
+    sort_by='level': ranked by Discord level only; raids is the 3rd column and does not affect ranking."""
+    ranked = board.queue_ranked(rows, sort_by=sort_by)
+    if sort_by == "raids":
+        title = "⚔️ Guild Queue · Raids Leaderboard"
+        subtitle = "Ranked by **raid completions** only. Discord level does not affect rank."
+        header = f"  #  {board.pad('Discord', 14)}  Raids  Level"
+        stat_lines = [board.queue_line(r, name, raids, level) for r, _, name, raids, level in ranked[:QUEUE_ROWS]]
+        footer = "Queue ranked by raids completed"
+        podium = [f"{board.MEDALS[r - 1]} {board.pad(name, 14)} {raids:>6,} raids  (Lv {level:,})"
+                  for r, _, name, raids, level in ranked if r <= 3 and raids]
+    else:
+        title = "⭐ Guild Queue · Discord Level Leaderboard"
+        subtitle = "Ranked by **Discord server level** only. Raid completions do not affect rank."
+        header = f"  #  {board.pad('Discord', 14)}  Level  Raids"
+        stat_lines = [board.queue_line(r, name, level, raids) for r, _, name, raids, level in ranked[:QUEUE_ROWS]]
+        footer = "Queue ranked by Discord server level"
+        podium = [f"{board.MEDALS[r - 1]} {board.pad(name, 14)} Lv {level:<4,}  ({raids:,} raids)"
+                  for r, _, name, raids, level in ranked if r <= 3 and level]
+
+    desc_parts = [subtitle]
+    if podium:
+        desc_parts.append("```\n" + "\n".join(podium) + "\n```")
+    elif not ranked:
+        desc_parts.append("No members in the queue yet.")
+    embed = discord.Embed(title=title, description="\n".join(desc_parts))
+    embed.add_field(name="Queue members", value=f"**{len(ranked)}**")
+    if ranked:
+        total_raids = sum(r for _, _, r, _ in rows)
+        avg_level = round(sum(lv for _, _, _, lv in rows) / len(rows))
+        embed.add_field(name="Total raids", value=f"**{total_raids:,}**")
+        embed.add_field(name="Avg level", value=f"**{avg_level:,}**")
+        lines = [header, *stat_lines]
+        if len(ranked) > QUEUE_ROWS:
+            lines.append(f"+{len(ranked) - QUEUE_ROWS} more")
+        for k, chunk in enumerate(board.pack_lines(lines, 1000)):
+            embed.add_field(name="Leaderboard" if k == 0 else "\u200b", value=f"```\n{chunk}\n```", inline=False)
+    return brand(embed, guild, footer)
+
+
+async def refresh_queue_boards(guild):
+    """Update the two queue leaderboard messages (Raids first, then Level)."""
+    async with _queue_lock:
+        row = db.get_guild(bot.db, guild.id)
+        channel = row and row["queue_channel_id"] and guild.get_channel(row["queue_channel_id"])
+        if not channel:
+            return
+        rows = queue_rows(guild)
+        embeds = (
+            ("queue_raids_message_id", queue_embed(guild, rows, sort_by="raids")),
+            ("queue_level_message_id", queue_embed(guild, rows, sort_by="level")),
+        )
+        # Try editing both in place first
+        edited = True
+        for field, embed in embeds:
+            mid = row[field]
+            if not mid:
+                edited = False
+                break
+            try:
+                await channel.get_partial_message(mid).edit(embed=embed)
+            except discord.NotFound:
+                edited = False
+                break
+            except discord.HTTPException as e:
+                log.warning("Queue board edit failed (%s) in guild %s: %s", field, guild.id, e)
+                return
+        if edited:
+            return
+        # If either message was missing/deleted, delete old leftovers and repost in order (Raids then Level)
+        for field, _ in embeds:
+            mid = row[field]
+            if mid:
+                try:
+                    await channel.get_partial_message(mid).delete()
+                except discord.HTTPException:
+                    pass
+        try:
+            raids_msg = await channel.send(embed=embeds[0][1])
+            level_msg = await channel.send(embed=embeds[1][1])
+            db.save_guild(bot.db, guild.id,
+                          queue_raids_message_id=raids_msg.id,
+                          queue_level_message_id=level_msg.id)
+        except discord.HTTPException as e:
+            log.warning("Queue board send failed in guild %s: %s", guild.id, e)
+
+
+async def check_queue_levelup(message):
+    """Listen to the configured Arcane level-up channel and auto-update matching queue members' exact level."""
+    row = db.get_guild(bot.db, message.guild.id)
+    if not row or not row["queue_level_channel_id"] or message.channel.id != row["queue_level_channel_id"]:
+        return
+    embed_texts = []
+    for emb in message.embeds:
+        if emb.title:
+            embed_texts.append(emb.title)
+        if emb.description:
+            embed_texts.append(emb.description)
+        for f in emb.fields:
+            embed_texts.append(f"{f.name} {f.value}")
+    parsed = board.parse_arcane_levelup(
+        content=message.content,
+        embed_texts=embed_texts,
+        mention_ids=[m.id for m in message.mentions],
+    )
+    if not parsed:
+        return
+    discord_id, level = parsed
+    changed, old_level = db.queue_set_level_if_present(
+        bot.db, message.guild.id, discord_id, level, bot.user.id if bot.user else 0
+    )
+    if changed:
+        log.info("Queue level auto-updated for %s in guild %s: %s -> %s",
+                 discord_id, message.guild.id, old_level, level)
+        await refresh_queue_boards(message.guild)
+
+
+class QueueBulkModal(discord.ui.Modal, title="Queue leaderboard bulk update"):
+    def __init__(self, text):
+        super().__init__()
+        self.entries = discord.ui.TextInput(
+            label="Member / @mention / ID: raids, level",
+            style=discord.TextStyle.paragraph,
+            default=text,
+            placeholder="e.g. PlayerName: 120, 15\n@User: 45, 8",
+            max_length=4000,
+        )
+        self.add_item(self.entries)
+
+    async def on_submit(self, interaction):
+        if not await require_staff(interaction):
+            return
+        row = db.get_guild(bot.db, interaction.guild_id)
+        if not row:
+            return await interaction.response.send_message("Run /setup first.", ephemeral=True)
+        name_to_id = {}
+        for m in interaction.guild.members:
+            name_to_id[m.name.lower()] = m.id
+            name_to_id[m.display_name.lower()] = m.id
+        parsed, bad = board.parse_queue_bulk(self.entries.value, name_to_id)
+        if parsed:
+            existing = {r["discord_id"] for r in db.queue_list(bot.db, interaction.guild_id)}
+            db.queue_bulk_upsert(
+                bot.db, interaction.guild_id,
+                [(did, raids, level) for did, (raids, level) in parsed.items()],
+                interaction.user.id,
+            )
+            role = row["queue_role_id"] and interaction.guild.get_role(row["queue_role_id"])
+            role_failed = 0
+            if role:
+                for did in parsed:
+                    if did in existing:
+                        continue
+                    member = interaction.guild.get_member(did)
+                    if member and role not in member.roles:
+                        try:
+                            await member.add_roles(role, reason="Added to guild queue leaderboard")
+                        except discord.HTTPException as e:
+                            role_failed += 1
+                            log.warning("Queue role add failed for %s in guild %s: %s", did, interaction.guild_id, e)
+        lines = [f"Saved {len(parsed)} queue member(s)."]
+        if parsed and row["queue_role_id"] and role_failed:
+            lines.append(f"Could not assign the queue role to {role_failed} member(s). Check Manage Roles and role order.")
+        if bad:
+            esc = discord.utils.escape_markdown
+            lines.append("Could not read (use `name: raids, level`): " + board.join_capped([esc(b) for b in bad], 800))
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+        if parsed:
+            await audit(interaction, f"bulk updated {len(parsed)} member(s) on the queue leaderboard.")
+            await refresh_queue_boards(interaction.guild)
+
+
+queue_group = app_commands.Group(name="queue", description="Guild queue leaderboards (staff only).", guild_only=True)
+
+
+@queue_group.command(name="setup", description="Staff: set the queue leaderboard channel, queue role, and optional Arcane level-up channel.")
+@app_commands.describe(
+    channel="Channel where the two queue leaderboards will be posted",
+    role="Guild queue role automatically given when a member is added",
+    level_channel="Optional: Arcane level-up channel to auto-update exact Discord levels",
+)
+async def queue_setup(
+    interaction: discord.Interaction,
+    channel: discord.TextChannel,
+    role: discord.Role,
+    level_channel: Optional[discord.TextChannel] = None,
+):
+    if not await require_staff(interaction):
+        return
+    row = db.get_guild(bot.db, interaction.guild_id)
+    if not row:
+        return await interaction.response.send_message("Run /setup first.", ephemeral=True)
+    perms = channel.permissions_for(interaction.guild.me)
+    if not (perms.view_channel and perms.send_messages and perms.embed_links):
+        return await interaction.response.send_message(
+            f"I cannot post in {channel.mention}. Give the bot View Channel, Send Messages and Embed Links there.",
+            ephemeral=True,
+        )
+    old_ch = row["queue_channel_id"] and interaction.guild.get_channel(row["queue_channel_id"])
+    if old_ch and old_ch.id != channel.id:
+        for field in ("queue_raids_message_id", "queue_level_message_id"):
+            if row[field]:
+                try:
+                    await old_ch.get_partial_message(row[field]).delete()
+                except discord.HTTPException:
+                    pass
+        db.save_guild(bot.db, interaction.guild_id, queue_raids_message_id=None, queue_level_message_id=None)
+    fields = {"queue_channel_id": channel.id, "queue_role_id": role.id}
+    if level_channel is not None:
+        fields["queue_level_channel_id"] = level_channel.id
+    db.save_guild(bot.db, interaction.guild_id, **fields)
+    msg = f"Queue leaderboards set in {channel.mention} with queue role {role.mention}."
+    if level_channel is not None:
+        msg += f"\nListening for Arcane level-ups in {level_channel.mention}."
+    elif row["queue_level_channel_id"]:
+        msg += f"\nArcane level-up channel: <#{row['queue_level_channel_id']}>."
+    else:
+        msg += "\nTip: pass `level_channel` to `/queue setup` anytime to auto-update exact levels from Arcane."
+    await interaction.response.send_message(msg, ephemeral=True)
+    await audit(interaction, f"configured queue leaderboards in {channel.mention} (role: {role.mention}).")
+    await refresh_queue_boards(interaction.guild)
+
+
+@queue_group.command(name="add", description="Staff: add a Discord member to the queue leaderboard and give them the queue role.")
+@app_commands.describe(
+    member="Discord member to add to the queue",
+    raids="Raid completions (defaults to 0)",
+    level="Exact Discord server level (defaults to 0)",
+)
+async def queue_add(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    raids: app_commands.Range[int, 0, 999999] = 0,
+    level: app_commands.Range[int, 0, 999999] = 0,
+):
+    if not await require_staff(interaction):
+        return
+    row = db.get_guild(bot.db, interaction.guild_id)
+    if not row or not row["queue_channel_id"]:
+        return await interaction.response.send_message("Run `/queue setup` first.", ephemeral=True)
+    db.queue_upsert(bot.db, interaction.guild_id, member.id, raids, level, interaction.user.id)
+    role_note = ""
+    role = row["queue_role_id"] and interaction.guild.get_role(row["queue_role_id"])
+    if role and role not in member.roles:
+        try:
+            await member.add_roles(role, reason="Added to guild queue leaderboard")
+            role_note = f" and gave them {role.mention}"
+        except discord.HTTPException as e:
+            log.warning("Queue role add failed for %s in guild %s: %s", member.id, interaction.guild_id, e)
+            role_note = f" (could not give {role.mention} — check Manage Roles and role order)"
+    elif role:
+        role_note = f" (already had {role.mention})"
+    await interaction.response.send_message(
+        f"Added {member.mention} to the queue leaderboard (`{raids:,}` raids, Level `{level:,}`){role_note}.",
+        ephemeral=True,
+    )
+    await audit(interaction, f"added {member.mention} to the queue leaderboard ({raids:,} raids, Lv {level:,}).")
+    await refresh_queue_boards(interaction.guild)
+
+
+@queue_group.command(name="remove", description="Staff: remove a member from the queue leaderboard and remove the queue role.")
+@app_commands.describe(member="Discord member to remove from the queue")
+async def queue_remove(interaction: discord.Interaction, member: discord.Member):
+    if not await require_staff(interaction):
+        return
+    row = db.get_guild(bot.db, interaction.guild_id)
+    if not row:
+        return await interaction.response.send_message("Run `/queue setup` first.", ephemeral=True)
+    removed = db.queue_remove(bot.db, interaction.guild_id, member.id)
+    role_note = ""
+    role = row["queue_role_id"] and interaction.guild.get_role(row["queue_role_id"])
+    if role and role in member.roles:
+        try:
+            await member.remove_roles(role, reason="Removed from guild queue leaderboard")
+            role_note = f" and removed {role.mention}"
+        except discord.HTTPException as e:
+            log.warning("Queue role remove failed for %s in guild %s: %s", member.id, interaction.guild_id, e)
+            role_note = f" (could not remove {role.mention} — check Manage Roles and role order)"
+    if not removed and not role_note:
+        return await interaction.response.send_message(f"{member.mention} is not on the queue leaderboard.", ephemeral=True)
+    await interaction.response.send_message(
+        f"Removed {member.mention} from the queue leaderboard{role_note}.",
+        ephemeral=True,
+    )
+    await audit(interaction, f"removed {member.mention} from the queue leaderboard.")
+    await refresh_queue_boards(interaction.guild)
+
+
+@queue_group.command(name="update", description="Staff: update a queue member's raids and/or exact Discord level.")
+@app_commands.describe(
+    member="Discord member already on the queue leaderboard",
+    raids="New total raid completions (leave blank to keep current)",
+    level="New exact Discord server level (leave blank to keep current)",
+)
+async def queue_update(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    raids: Optional[app_commands.Range[int, 0, 999999]] = None,
+    level: Optional[app_commands.Range[int, 0, 999999]] = None,
+):
+    if not await require_staff(interaction):
+        return
+    if raids is None and level is None:
+        return await interaction.response.send_message("Provide at least `raids` or `level` to update.", ephemeral=True)
+    if not db.queue_update_member(bot.db, interaction.guild_id, member.id, raids=raids, level=level, by=interaction.user.id):
+        return await interaction.response.send_message(
+            f"{member.mention} is not on the queue leaderboard yet. Use `/queue add` first.",
+            ephemeral=True,
+        )
+    updated = db.queue_get(bot.db, interaction.guild_id, member.id)
+    await interaction.response.send_message(
+        f"Updated {member.mention}: `{updated['raids']:,}` raids, Level `{updated['level']:,}`.",
+        ephemeral=True,
+    )
+    await audit(interaction, f"updated {member.mention} on the queue leaderboard ({updated['raids']:,} raids, Lv {updated['level']:,}).")
+    await refresh_queue_boards(interaction.guild)
+
+
+@queue_group.command(name="bulk", description="Staff: add or update multiple queue members at once (name: raids, level).")
+async def queue_bulk(interaction: discord.Interaction):
+    if not await require_staff(interaction):
+        return
+    row = db.get_guild(bot.db, interaction.guild_id)
+    if not row or not row["queue_channel_id"]:
+        return await interaction.response.send_message("Run `/queue setup` first.", ephemeral=True)
+    rows = sorted(queue_rows(interaction.guild), key=lambda r: r[1].lower())
+    text = "\n".join(f"{name}: {raids}, {level}" for _, name, raids, level in rows)
+    if len(text) > 4000:
+        return await interaction.response.send_message(
+            "Too many queue members for one form. Use `/queue add` or `/queue update` instead.",
+            ephemeral=True,
+        )
+    await interaction.response.send_modal(QueueBulkModal(text))
+
+
+@queue_group.command(name="list", description="Staff: show all members currently in the queue leaderboard.")
+async def queue_list_cmd(interaction: discord.Interaction):
+    if not await require_staff(interaction):
+        return
+    rows = board.queue_ranked(queue_rows(interaction.guild), sort_by="raids")
+    if not rows:
+        return await interaction.response.send_message("No members in the queue leaderboard yet.", ephemeral=True)
+    lines = [f"{r}. <@{did}> — `{raids:,}` raids · Lv `{level:,}`" for r, did, _, raids, level in rows]
+    embed = discord.Embed(title=f"Guild Queue ({len(rows)})")
+    for k, chunk in enumerate(board.pack_lines(lines, 1024)):
+        embed.add_field(name="Members" if k == 0 else "\u200b", value=chunk, inline=False)
+    await interaction.response.send_message(embed=brand(embed, interaction.guild), ephemeral=True)
+
+
+@queue_group.command(name="refresh", description="Staff: refresh both queue leaderboard messages.")
+async def queue_refresh(interaction: discord.Interaction):
+    if not await require_staff(interaction):
+        return
+    await interaction.response.send_message("Refreshing queue leaderboards…", ephemeral=True)
+    await refresh_queue_boards(interaction.guild)
+
+
+@queue_group.command(name="stop", description="Staff: stop posting updates to the queue leaderboard channel.")
+async def queue_stop(interaction: discord.Interaction):
+    if not await require_staff(interaction):
+        return
+    db.save_guild(bot.db, interaction.guild_id,
+                  queue_channel_id=None, queue_level_channel_id=None,
+                  queue_raids_message_id=None, queue_level_message_id=None)
+    await interaction.response.send_message("Queue leaderboards stopped. Member data is kept.", ephemeral=True)
+    await audit(interaction, "stopped the queue leaderboards.")
+
+
+bot.tree.add_command(queue_group)
 
 
 def command_lines():

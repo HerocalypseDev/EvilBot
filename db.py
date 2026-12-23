@@ -131,6 +131,15 @@ CREATE TABLE IF NOT EXISTS raids (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (guild_id, discord_id)
 );
+CREATE TABLE IF NOT EXISTS queue_members (
+    guild_id   INTEGER NOT NULL,
+    discord_id INTEGER NOT NULL,
+    raids      INTEGER NOT NULL DEFAULT 0,
+    level      INTEGER NOT NULL DEFAULT 0,
+    added_by   INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (guild_id, discord_id)
+);
 """
 
 
@@ -201,7 +210,11 @@ def connect(path):
                          ("loa_channel_id", "INTEGER"), ("loa_review_channel_id", "INTEGER"),
                          ("loa_role_id", "INTEGER"), ("loa_message_id", "INTEGER"),
                          ("strike_channel_id", "INTEGER"), ("extra_staff_role_id", "INTEGER"),
-                         ("raids_channel_id", "INTEGER"), ("raids_message_id", "INTEGER")):  # columns added after the first release
+                         ("raids_channel_id", "INTEGER"), ("raids_message_id", "INTEGER"),
+                         ("queue_channel_id", "INTEGER"), ("queue_role_id", "INTEGER"),
+                         ("queue_level_channel_id", "INTEGER"),
+                         ("queue_raids_message_id", "INTEGER"),
+                         ("queue_level_message_id", "INTEGER")):  # columns added after the first release
         if column not in have:
             conn.execute(f"ALTER TABLE guilds ADD COLUMN {column} {kind}")
     return conn
@@ -215,7 +228,9 @@ GUILD_FIELDS = {"panel_channel_id", "status_message_id", "officer_role_id",
                 "attend_message_id", "attend_data_channel_id", "attend_data_message_ids", "staff_channel_id",
                 "welcome_channel_id", "xp_channel_id", "xp_message_id", "xp_review_channel_id",
                 "loa_channel_id", "loa_review_channel_id", "loa_role_id", "loa_message_id", "strike_channel_id",
-                "extra_staff_role_id", "raids_channel_id", "raids_message_id"}
+                "extra_staff_role_id", "raids_channel_id", "raids_message_id",
+                "queue_channel_id", "queue_role_id", "queue_level_channel_id",
+                "queue_raids_message_id", "queue_level_message_id"}
                 
 
 
@@ -859,3 +874,84 @@ def raids_set(conn, guild_id, counts, logged_by):
 def raids_counts(conn, guild_id):
     return {r["discord_id"]: r["count"] for r in
             conn.execute("SELECT discord_id, count FROM raids WHERE guild_id = ?", (guild_id,))}
+
+
+# --- queue leaderboard: applicants waiting to join the guild ---
+
+def queue_upsert(conn, guild_id, discord_id, raids, level, added_by):
+    """Add or update a member in the queue leaderboard."""
+    with conn:
+        conn.execute(
+            "INSERT INTO queue_members (guild_id, discord_id, raids, level, added_by, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (guild_id, discord_id) DO UPDATE SET raids = excluded.raids, "
+            "level = excluded.level, added_by = excluded.added_by, updated_at = excluded.updated_at",
+            (guild_id, discord_id, raids, level, added_by, now_iso()))
+
+
+def queue_remove(conn, guild_id, discord_id):
+    """Remove a member from the queue leaderboard. Returns True if a row was deleted."""
+    with conn:
+        return conn.execute(
+            "DELETE FROM queue_members WHERE guild_id = ? AND discord_id = ?",
+            (guild_id, discord_id)).rowcount == 1
+
+
+def queue_get(conn, guild_id, discord_id):
+    return conn.execute(
+        "SELECT discord_id, raids, level, added_by, updated_at FROM queue_members "
+        "WHERE guild_id = ? AND discord_id = ?",
+        (guild_id, discord_id)).fetchone()
+
+
+def queue_list(conn, guild_id):
+    return conn.execute(
+        "SELECT discord_id, raids, level, added_by, updated_at FROM queue_members "
+        "WHERE guild_id = ?",
+        (guild_id,)).fetchall()
+
+
+def queue_update_member(conn, guild_id, discord_id, raids=None, level=None, by=None):
+    """Update raids and/or level for an existing queue member. Returns True if updated."""
+    row = queue_get(conn, guild_id, discord_id)
+    if not row:
+        return False
+    new_raids = row["raids"] if raids is None else raids
+    new_level = row["level"] if level is None else level
+    new_by = row["added_by"] if by is None else by
+    with conn:
+        conn.execute(
+            "UPDATE queue_members SET raids = ?, level = ?, added_by = ?, updated_at = ? "
+            "WHERE guild_id = ? AND discord_id = ?",
+            (new_raids, new_level, new_by, now_iso(), guild_id, discord_id))
+    return True
+
+
+def queue_set_level_if_present(conn, guild_id, discord_id, level, by):
+    """Update a queue member's Discord level only if they are on the queue board and the level changed.
+    Returns (changed, old_level)."""
+    row = queue_get(conn, guild_id, discord_id)
+    if not row:
+        return False, None
+    old_level = row["level"]
+    if old_level == level:
+        return False, old_level
+    with conn:
+        conn.execute(
+            "UPDATE queue_members SET level = ?, added_by = ?, updated_at = ? "
+            "WHERE guild_id = ? AND discord_id = ?",
+            (level, by, now_iso(), guild_id, discord_id))
+    return True, old_level
+
+
+def queue_bulk_upsert(conn, guild_id, entries, by):
+    """entries = [(discord_id, raids, level)]. Inserts or updates all in one transaction."""
+    now = now_iso()
+    with conn:
+        conn.executemany(
+            "INSERT INTO queue_members (guild_id, discord_id, raids, level, added_by, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (guild_id, discord_id) DO UPDATE SET raids = excluded.raids, "
+            "level = excluded.level, added_by = excluded.added_by, updated_at = excluded.updated_at",
+            [(guild_id, did, raids, level, by, now) for did, raids, level in entries])
+
