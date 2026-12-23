@@ -3123,7 +3123,11 @@ async def queue_setup(
     if level_channel is not None:
         fields["queue_level_channel_id"] = level_channel.id
     db.save_guild(bot.db, interaction.guild_id, **fields)
+    role_ids = [m.id for m in role.members if not m.bot]
+    imported = db.queue_add_missing(bot.db, interaction.guild_id, role_ids, interaction.user.id) if role_ids else 0
     msg = f"Queue leaderboards set in {channel.mention} with queue role {role.mention}."
+    if imported:
+        msg += f"\nImported **{imported}** existing member(s) who already have {role.mention} (starting at 0 raids / Lv 0)."
     if level_channel is not None:
         msg += f"\nListening for Arcane level-ups in {level_channel.mention}."
     elif row["queue_level_channel_id"]:
@@ -3131,7 +3135,7 @@ async def queue_setup(
     else:
         msg += "\nTip: pass `level_channel` to `/queue setup` anytime to auto-update exact levels from Arcane."
     await interaction.response.send_message(msg, ephemeral=True)
-    await audit(interaction, f"configured queue leaderboards in {channel.mention} (role: {role.mention}).")
+    await audit(interaction, f"configured queue leaderboards in {channel.mention} (role: {role.mention}, imported {imported} member(s)).")
     await refresh_queue_boards(interaction.guild)
 
 
@@ -3261,11 +3265,19 @@ async def queue_list_cmd(interaction: discord.Interaction):
     await interaction.response.send_message(embed=brand(embed, interaction.guild), ephemeral=True)
 
 
-@queue_group.command(name="refresh", description="Staff: refresh both queue leaderboard messages.")
+@queue_group.command(name="refresh", description="Staff: sync members with the queue role and refresh both queue leaderboards.")
 async def queue_refresh(interaction: discord.Interaction):
     if not await require_staff(interaction):
         return
-    await interaction.response.send_message("Refreshing queue leaderboards…", ephemeral=True)
+    row = db.get_guild(bot.db, interaction.guild_id)
+    role = row and row["queue_role_id"] and interaction.guild.get_role(row["queue_role_id"])
+    imported = 0
+    if role:
+        role_ids = [m.id for m in role.members if not m.bot]
+        if role_ids:
+            imported = db.queue_add_missing(bot.db, interaction.guild_id, role_ids, interaction.user.id)
+    extra = f" (added {imported} member(s) with {role.mention})" if imported else ""
+    await interaction.response.send_message(f"Refreshing queue leaderboards…{extra}", ephemeral=True)
     await refresh_queue_boards(interaction.guild)
 
 

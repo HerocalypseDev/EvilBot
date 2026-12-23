@@ -955,3 +955,16 @@ def queue_bulk_upsert(conn, guild_id, entries, by):
             "level = excluded.level, added_by = excluded.added_by, updated_at = excluded.updated_at",
             [(guild_id, did, raids, level, by, now) for did, raids, level in entries])
 
+
+def queue_add_missing(conn, guild_id, discord_ids, by):
+    """Add any discord_ids not yet in queue_members with raids=0, level=0.
+    Never overwrites existing members. Returns the number of newly added members."""
+    now = now_iso()
+    before = conn.total_changes
+    with conn:
+        conn.executemany(
+            "INSERT OR IGNORE INTO queue_members (guild_id, discord_id, raids, level, added_by, updated_at) "
+            "VALUES (?, ?, 0, 0, ?, ?)",
+            [(guild_id, did, by, now) for did in discord_ids])
+    return conn.total_changes - before
+
